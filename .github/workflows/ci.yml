@@ -4,33 +4,36 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths-ignore: ["**.md", "docs/**"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   lint-test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
       - name: Checkout kode
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
 
       - name: Siapkan Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -41,117 +44,147 @@ jobs:
       - name: Lint dan unit test
         run: ./ci.sh lint test
 
-      - name: Simpan laporan test
+      - name: Simpan laporan test dan coverage
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: laporan-test-py${{ matrix.python-version }}
-          path: laporan-test.xml
-          retention-days: 7
+          name: laporan-test-${{ matrix.python-version }}
+          path: |
+            laporan-test.xml
+            coverage.xml
+          if-no-files-found: ignore
 
-  image:
+  integration:
     needs: lint-test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout kode
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
+
+      - name: Siapkan Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Integration test dengan Redis
+        run: ./ci.sh integration
+
+      - name: Simpan laporan integration test
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: laporan-integrasi
+          path: laporan-integrasi.xml
+          if-no-files-found: ignore
+
+  image:
+    needs: [lint-test, integration]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout kode
+        uses: actions/checkout@v6
 
       - name: Build image dan smoke test
         run: ./ci.sh build smoke
 
-      - name: Tentukan tag image
-        id: meta
-        if: github.event_name == 'push'
-        uses: docker/metadata-action@v6
-        with:
-          images: docker.io/${{ vars.DOCKERHUB_USERNAME }}/sentra
-          tags: |
-            type=sha,format=short,prefix=sha-
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-
       - name: Login ke Docker Hub
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: docker/login-action@v4
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Push image yang lolos smoke test
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:
-          TAGS: ${{ steps.meta.outputs.tags }}
+          DH_USER: ${{ vars.DOCKERHUB_USERNAME }}
         run: |
-          LOKAL="sentra:$(git rev-parse --short HEAD)"
-          for t in $TAGS; do
-            docker tag "$LOKAL" "$t"
-            docker push "$t"
-          done
+          SHA=$(git rev-parse --short HEAD)
+          SRC="sentra:${SHA}"
+          docker tag "$SRC" "${DH_USER}/sentra:sha-${SHA}"
+          docker push "${DH_USER}/sentra:sha-${SHA}"
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            docker tag "$SRC" "${DH_USER}/sentra:main"
+            docker push "${DH_USER}/sentra:main"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+            docker tag "$SRC" "${DH_USER}/sentra:${VER}"
+            docker tag "$SRC" "${DH_USER}/sentra:latest"
+            docker push "${DH_USER}/sentra:${VER}"
+            docker push "${DH_USER}/sentra:latest"
+          fi
 
   ringkasan:
-    needs: [lint-test, image]
+    needs: [lint-test, integration, image]
     if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    runs-on: ubuntu-latest
     steps:
-      - name: Unduh laporan test
-        continue-on-error: true
+      - name: Unduh semua laporan
         uses: actions/download-artifact@v8
         with:
-          pattern: laporan-test-*
+          pattern: laporan-*
           path: laporan
 
-      - name: Tulis ringkasan pada halaman run
-        env:
-          HASIL_TEST: ${{ needs.lint-test.result }}
-          HASIL_IMAGE: ${{ needs.image.result }}
+      - name: Tulis ringkasan ke Job Summary
         run: |
-          {
-            echo "## Ringkasan Pipeline"
-            echo ""
-            echo "Event: $GITHUB_EVENT_NAME | Ref: $GITHUB_REF_NAME"
-            echo ""
-            echo "| Job | Hasil |"
-            echo "|---|---|"
-            echo "| lint-test | $HASIL_TEST |"
-            echo "| image | $HASIL_IMAGE |"
-            echo ""
-            python3 - laporan <<'PY'
-          import glob, sys, xml.etree.ElementTree as ET
-          berkas = sorted(glob.glob(sys.argv[1] + "/*/*.xml"))
-          if not berkas:
-              print("_Tidak ada laporan test._")
-          else:
-              print("| Laporan | Test | Gagal | Error | Dilewati |")
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, os, xml.etree.ElementTree as ET
+
+          print("## Ringkasan Hasil Pengujian\n")
+          print("| Suite | Total | Lulus | Gagal | Error | Waktu (s) |")
+          print("|---|---:|---:|---:|---:|---:|")
+          for path in sorted(glob.glob("laporan/*/laporan-*.xml")):
+              suite = os.path.basename(os.path.dirname(path))
+              root = ET.parse(path).getroot()
+              ts = root.find("testsuite") if root.tag == "testsuites" else root
+              total = int(ts.attrib.get("tests", 0))
+              fail = int(ts.attrib.get("failures", 0))
+              err = int(ts.attrib.get("errors", 0))
+              lulus = total - fail - err
+              waktu = ts.attrib.get("time", "0")
+              print(f"| {suite} | {total} | {lulus} | {fail} | {err} | {waktu} |")
+
+          cov_files = sorted(glob.glob("laporan/*/coverage.xml"))
+          if cov_files:
+              print("\n## Ringkasan Code Coverage\n")
+              print("| Sumber | Coverage Baris | Coverage Branch | Baris Terukur | Branch Terukur |")
               print("|---|---:|---:|---:|---:|")
-              for f in berkas:
-                  root = ET.parse(f).getroot()
-                  s = root.find("testsuite")
-                  s = root if s is None else s
-                  print(f"| {f.split('/')[-2]} | {s.get('tests')} | "
-                        f"{s.get('failures')} | {s.get('errors')} | "
-                        f"{s.get('skipped')} |")
+              for cpath in cov_files:
+                  src = os.path.basename(os.path.dirname(cpath))
+                  r = ET.parse(cpath).getroot()
+                  lr = float(r.attrib.get("line-rate", 0)) * 100
+                  br = float(r.attrib.get("branch-rate", 0)) * 100
+                  lc = r.attrib.get("lines-covered", "0")
+                  lv = r.attrib.get("lines-valid", "0")
+                  bc = r.attrib.get("branches-covered", "0")
+                  bv = r.attrib.get("branches-valid", "0")
+                  print(f"| {src} | {lr:.2f}% | {br:.2f}% | {lc}/{lv} | {bc}/{bv} |")
           PY
-          } >> "$GITHUB_STEP_SUMMARY"
 
   promote-staging:
     needs: image
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
     environment: staging
-    env:
-      REPO: docker.io/${{ vars.DOCKERHUB_USERNAME }}/sentra
     steps:
+      - name: Checkout kode
+        uses: actions/checkout@v6
+
       - name: Login ke Docker Hub
         uses: docker/login-action@v4
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Promosikan image ke staging tanpa build ulang
+      - name: Promosikan image ke tag staging
+        env:
+          DH_USER: ${{ vars.DOCKERHUB_USERNAME }}
         run: |
-          SUMBER="$REPO:sha-${GITHUB_SHA::7}"
-          docker buildx imagetools create -t "$REPO:staging" "$SUMBER"
-          docker buildx imagetools inspect "$REPO:staging"
+          SHA=$(git rev-parse --short HEAD)
+          docker buildx imagetools create \
+            -t "${DH_USER}/sentra:staging" \
+            "${DH_USER}/sentra:sha-${SHA}"

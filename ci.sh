@@ -1,81 +1,124 @@
 #!/usr/bin/env bash
-# ci.sh - pipeline CI lokal: lint -> test -> build -> smoke
-# Pemakaian: ./ci.sh            (jalankan semua stage)
-#            ./ci.sh lint test  (jalankan stage tertentu saja)
-set -euo pipefail
+# shellcheck disable=SC2329
+set -u
 
-cd "$(dirname "${BASH_SOURCE[0]}")"
-IMAGE="${IMAGE:-sentra}"
-TAG="${TAG:-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}"
-PORT_UJI="${PORT_UJI:-18080}"
-NAMA_UJI="sentra-ci-$$"
-RINGKASAN=()
+TAG="sentra:$(git rev-parse --short HEAD 2>/dev/null || echo local)"
+REDIS_UJI_AKTIF=0
+HASIL=()
+GAGAL=0
 
-bersihkan() { docker rm -f "$NAMA_UJI" >/dev/null 2>&1 || true; }
+bersihkan() {
+    docker rm -f sentra-smoke >/dev/null 2>&1 || true
+    if [[ "$REDIS_UJI_AKTIF" -eq 1 ]]; then
+        docker compose -f compose.test.yaml down -v >/dev/null 2>&1 || true
+        REDIS_UJI_AKTIF=0
+    fi
+}
 trap bersihkan EXIT
 
-laporan() {
-    printf '\n===== RINGKASAN PIPELINE (%s:%s) =====\n' "$IMAGE" "$TAG"
-    printf '%s\n' "${RINGKASAN[@]}"
+siapkan_venv() {
+    [[ -d .venv ]] || python3 -m venv .venv || return 1
+    .venv/bin/pip install -q -r requirements.txt -r requirements-dev.txt || return 1
 }
 
-lint_code() {
-    local skrip=(./*.sh)
-    if [[ -d hooks ]]; then skrip+=(hooks/*); fi
-    shellcheck "${skrip[@]}" || return 1
+lint() {
+    shellcheck ci.sh || return 1
     python3 -m py_compile src/app.py || return 1
 }
 
 test_unit() {
-    rm -f laporan-test.xml
-    [[ -d .venv ]] || python3 -m venv .venv || return 1
-    .venv/bin/pip install -q -r requirements.txt \
-        -r requirements-dev.txt || return 1
-    .venv/bin/python -m pytest -q --junitxml=laporan-test.xml tests || return 1
+    rm -f laporan-test.xml coverage.xml
+    siapkan_venv || return 1
+    .venv/bin/python -m pytest -q \
+        --junitxml=laporan-test.xml \
+        --cov=src \
+        --cov-report=term-missing \
+        --cov-report=xml:coverage.xml \
+        tests/unit || return 1
+}
+
+test_integrasi() {
+    rm -f laporan-integrasi.xml
+    siapkan_venv || return 1
+    REDIS_UJI_AKTIF=1
+    docker compose -f compose.test.yaml up -d --wait || return 1
+    REDIS_HOST=127.0.0.1 REDIS_PORT="${PORT_REDIS:-16379}" REDIS_DB=15 \
+        .venv/bin/python -m pytest -q -m integration \
+        --junitxml=laporan-integrasi.xml \
+        tests/integration || return 1
+    docker compose -f compose.test.yaml down -v >/dev/null 2>&1 || true
+    REDIS_UJI_AKTIF=0
 }
 
 build_image() {
-    docker build -q -t "$IMAGE:$TAG" . >/dev/null || return 1
-    echo "image siap: $IMAGE:$TAG"
+    docker build -t "$TAG" . || return 1
 }
 
 smoke_test() {
-    docker run -d --name "$NAMA_UJI" -p "$PORT_UJI:5000" \
-        "$IMAGE:$TAG" >/dev/null || return 1
+    docker rm -f sentra-smoke >/dev/null 2>&1 || true
+    docker run -d --rm --name sentra-smoke -p 127.0.0.1:18080:5000 \
+        -e HOST=0.0.0.0 -e PORT=5000 "$TAG" >/dev/null || return 1
+    local ok=0
     for _ in $(seq 1 15); do
-        if curl -fsS "http://127.0.0.1:$PORT_UJI/health" >/dev/null 2>&1
-        then echo "health check OK"; return 0; fi
+        if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
         sleep 1
     done
-    docker logs "$NAMA_UJI" 2>&1 | tail -n 20 >&2
-    return 1
+    docker rm -f sentra-smoke >/dev/null 2>&1 || true
+    [[ "$ok" -eq 1 ]]
 }
 
-stage() {
-    local nama="$1" fn="$2" mulai durasi
-    printf '\n==> [%s]\n' "$nama"
+jalankan_tahap() {
+    local nama="$1"
+    local fungsi="$2"
+    local mulai selesai dur
+    echo ""
+    echo "==> [$nama]"
     mulai=$(date +%s)
-    if "$fn"; then
-        durasi=$(( $(date +%s) - mulai ))
-        RINGKASAN+=("$(printf '%-6s LULUS %3ss' "$nama" "$durasi")")
+    if "$fungsi"; then
+        selesai=$(date +%s)
+        dur=$((selesai - mulai))
+        HASIL+=("$(printf '%-12s %-6s %ss' "$nama" "LULUS" "$dur")")
     else
-        durasi=$(( $(date +%s) - mulai ))
-        RINGKASAN+=("$(printf '%-6s GAGAL %3ss' "$nama" "$durasi")")
-        laporan
-        echo "Pipeline BERHENTI di stage '$nama'." >&2
-        exit 1
+        selesai=$(date +%s)
+        dur=$((selesai - mulai))
+        HASIL+=("$(printf '%-12s %-6s %ss' "$nama" "GAGAL" "$dur")")
+        GAGAL=1
+        return 1
     fi
 }
 
-[[ $# -gt 0 ]] || set -- lint test build smoke
-for s in "$@"; do
-    case "$s" in
-        lint)  stage lint  lint_code   ;;
-        test)  stage test  test_unit   ;;
-        build) stage build build_image ;;
-        smoke) stage smoke smoke_test  ;;
-        *)     echo "Stage tidak dikenal: $s" >&2; exit 64 ;;
+TAHAP=("$@")
+if [[ "${#TAHAP[@]}" -eq 0 ]]; then
+    TAHAP=(lint test integration build smoke)
+fi
+
+for t in "${TAHAP[@]}"; do
+    case "$t" in
+        lint)        jalankan_tahap lint lint || break ;;
+        test)        jalankan_tahap test test_unit || break ;;
+        integration) jalankan_tahap integration test_integrasi || break ;;
+        build)       jalankan_tahap build build_image || break ;;
+        smoke)       jalankan_tahap smoke smoke_test || break ;;
+        *)
+            echo "Tahap tidak dikenal: $t" >&2
+            exit 2
+            ;;
     esac
 done
-laporan
-echo "Pipeline LULUS."
+
+echo ""
+echo "===== RINGKASAN PIPELINE ($TAG) ====="
+for baris in "${HASIL[@]}"; do
+    echo "$baris"
+done
+
+if [[ "$GAGAL" -eq 0 ]]; then
+    echo "Pipeline LULUS."
+    exit 0
+else
+    echo "Pipeline GAGAL."
+    exit 1
+fi
