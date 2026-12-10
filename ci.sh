@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2329
 set -u
 
 TAG="sentra:$(git rev-parse --short HEAD 2>/dev/null || echo local)"
